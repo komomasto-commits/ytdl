@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Environment
@@ -16,65 +17,121 @@ import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import java.io.File
+import java.util.concurrent.Semaphore
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
 class DownloadService : Service() {
 
     companion object {
         const val CHANNEL = "dl"
-        const val NOTIF_ID = 1
-        const val DONE_ID = 2
+        const val SUMMARY_ID = 1
+        const val EXTRA_ID = "job"
+        private val slots = Semaphore(3)   // 3 تحميلات في نفس الوقت، والباقي بيستنى دوره
 
-        @Volatile var status = "idle"   // idle | running | done | error
-        @Volatile var percent = 0
-        @Volatile var text = ""
+        fun start(ctx: Context, job: Job) {
+            ctx.startForegroundService(
+                Intent(ctx, DownloadService::class.java).putExtra(EXTRA_ID, job.id)
+            )
+        }
     }
 
-    private var worker: Thread? = null
+    private val active = AtomicInteger(0)
+    @Volatile private var lastStartId = 0
     private var wakeLock: PowerManager.WakeLock? = null
+    @Volatile private var lastSummaryKey = ""
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStartId = startId
         createChannel()
         startForeground(
-            NOTIF_ID,
-            build("جاري التحضير...", 0, true, true),
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            SUMMARY_ID, summary(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
         )
 
-        val url = intent?.getStringExtra("url")
-        val kind = intent?.getStringExtra("kind") ?: "video"
-        val q = intent?.getIntExtra("q", 0) ?: 0
-        if (url == null || worker?.isAlive == true) {
-            if (worker?.isAlive != true) stopSelf()
+        val job = Downloads.find(intent?.getIntExtra(EXTRA_ID, -1) ?: -1)
+        if (job == null) {
+            maybeStop()
             return START_NOT_STICKY
         }
 
-        val pm = getSystemService(POWER_SERVICE) as PowerManager
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ytdl:download").apply {
-            acquire(3 * 60 * 60 * 1000L)
+        if (wakeLock == null) {
+            val pm = getSystemService(POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "abdo:download").apply {
+                acquire(4 * 60 * 60 * 1000L)
+            }
         }
 
-        worker = thread { work(url, kind, q) }
+        active.incrementAndGet()
+        val gen = ++job.gen
+        thread {
+            try {
+                run(job, gen)
+            } finally {
+                updateSummary(force = true)
+                if (active.decrementAndGet() == 0) {
+                    try { wakeLock?.release() } catch (_: Throwable) {}
+                    wakeLock = null
+                    maybeStop()
+                }
+            }
+        }
         return START_NOT_STICKY
     }
 
-    private fun work(url: String, kind: String, q: Int) {
-        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-        val tmp = File(getExternalFilesDir(null) ?: cacheDir, "tmp")
+    private fun maybeStop() {
+        val id = lastStartId
+        if (active.get() == 0) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf(id)
+        }
+    }
+
+    // ------------------------------------------------------------ تشغيل مهمة
+    private fun run(job: Job, gen: Int) {
+        slots.acquire()
         try {
-            // لو العملية اتفتحت من الصفر والمحرك لسه ما اتجهزش
+            if (job.gen != gen) return                       // اتبدأت مهمة أحدث لنفس الملف
+            if (job.cancelled) {
+                Downloads.tmpDir(this, job).deleteRecursively()
+                job.status = "cancelled"
+                return
+            }
+            if (job.status == "paused") return               // اتوقفت وهي في الانتظار
+            job.status = "running"
+            job.pausedByUser = false
+            job.text = "بدأ التحميل..."
+            updateSummary(force = true)
+            download(job)
+        } finally {
+            slots.release()
+        }
+    }
+
+    private fun download(job: Job) {
+        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        val tmp = Downloads.tmpDir(this, job)
+        try {
             YoutubeDL.getInstance().init(application)
             FFmpeg.getInstance().init(application)
-
-            tmp.deleteRecursively()
             tmp.mkdirs()
 
-            val req = YoutubeDLRequest(url)
+            val q = job.q
+            val req = YoutubeDLRequest(job.url)
             req.addOption("--no-playlist")
+            req.addOption("--continue")
+            // أقصى سرعة
+            req.addOption("--concurrent-fragments", "8")
+            req.addOption("--http-chunk-size", "10M")
+            // لو النت فصل: يحاول شوية وبعدين يقف ويحتفظ بالجزء اللي اتحمّل
+            req.addOption("--socket-timeout", "15")
+            req.addOption("--retries", "5")
+            req.addOption("--fragment-retries", "5")
+            req.addOption("--retry-sleep", "3")
+            req.addOption("--retry-sleep", "fragment:3")
             req.addOption("-o", tmp.absolutePath + "/%(title).150B.%(ext)s")
-            if (kind == "audio") {
+            if (job.kind == "audio") {
                 req.addOption("-x")
                 req.addOption("--audio-format", "mp3")
                 req.addOption("--audio-quality", "${q}K")
@@ -87,20 +144,14 @@ class DownloadService : Service() {
                 req.addOption("--merge-output-format", "mp4")
             }
 
-            var last = -1
-            YoutubeDL.getInstance().execute(req, null) { progress, eta, _ ->
+            YoutubeDL.getInstance().execute(req, job.procId) { progress, eta, _ ->
                 val p = progress.toInt().coerceIn(0, 100)
-                percent = p
-                text = "$p%  •  باقي ${eta}ث"
-                if (p != last) {
-                    last = p
-                    nm.notify(NOTIF_ID, build("جاري التحميل $p%", p, false, true))
-                }
+                job.percent = p
+                job.text = "$p%  •  باقي ${eta}ث"
+                updateSummary()
             }
 
-            text = "جاري الحفظ..."
-            nm.notify(NOTIF_ID, build("جاري الحفظ...", 100, true, true))
-
+            job.text = "جاري الحفظ..."
             val out = tmp.listFiles()
                 ?.filter { it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".ytdl") }
                 ?.maxByOrNull { it.lastModified() }
@@ -108,19 +159,32 @@ class DownloadService : Service() {
             val name = saveToDownloads(out)
             tmp.deleteRecursively()
 
-            percent = 100
-            text = "✅ اتحفظ في مجلد Download:\n$name"
-            status = "done"
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            nm.notify(DONE_ID, build("✅ تم التحميل", 100, false, false, name))
+            job.percent = 100
+            job.text = "✅ اتحفظ في مجلد Download:\n$name"
+            job.status = "done"
+            nm.notify(1000 + job.id, build("✅ تم التحميل", 100, false, false, name))
         } catch (e: Throwable) {
-            text = "فشل التحميل:\n${e.message}"
-            status = "error"
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            nm.notify(DONE_ID, build("❌ فشل التحميل", 0, false, false, e.message ?: ""))
-        } finally {
-            try { wakeLock?.release() } catch (_: Throwable) {}
-            stopSelf()
+            when {
+                job.cancelled -> {
+                    tmp.deleteRecursively()
+                    job.status = "cancelled"
+                    nm.cancel(1000 + job.id)
+                }
+                job.pausedByUser -> {
+                    job.text = "⏸ متوقف مؤقتًا عند ${job.percent}%"
+                    job.status = "paused"
+                }
+                tmp.listFiles()?.isNotEmpty() == true -> {
+                    job.text = "⚠️ التحميل اتقطع عند ${job.percent}% (غالبًا النت فصل).\nلما النت يرجع اضغط استكمال."
+                    job.status = "paused"
+                    nm.notify(1000 + job.id, build("⚠️ اتقطع: ${job.title}", job.percent, false, false, "افتح التطبيق واضغط استكمال"))
+                }
+                else -> {
+                    job.text = "فشل التحميل:\n${e.message}"
+                    job.status = "error"
+                    nm.notify(1000 + job.id, build("❌ فشل: ${job.title}", 0, false, false, e.message ?: ""))
+                }
+            }
         }
     }
 
@@ -143,6 +207,27 @@ class DownloadService : Service() {
             f.inputStream().use { it.copyTo(out) }
         }
         return f.name
+    }
+
+    // ------------------------------------------------------------ الإشعارات
+    private fun updateSummary(force: Boolean = false) {
+        val act = Downloads.jobs.filter { it.status == "running" || it.status == "queued" }
+        val running = act.filter { it.status == "running" }
+        val avg = if (running.isEmpty()) 0 else running.sumOf { it.percent } / running.size
+        val key = "${act.size}:$avg"
+        if (!force && key == lastSummaryKey) return
+        lastSummaryKey = key
+        (getSystemService(NOTIFICATION_SERVICE) as NotificationManager)
+            .notify(SUMMARY_ID, summary())
+    }
+
+    private fun summary(): Notification {
+        val act = Downloads.jobs.filter { it.status == "running" || it.status == "queued" }
+        val running = act.filter { it.status == "running" }
+        val avg = if (running.isEmpty()) 0 else running.sumOf { it.percent } / running.size
+        val title = if (act.isEmpty()) "Abdo" else "جاري تحميل ${act.size} ملف"
+        val body = if (act.size > running.size) "${act.size - running.size} في الانتظار" else null
+        return build(title, avg, running.isEmpty(), true, body)
     }
 
     private fun createChannel() {
@@ -173,5 +258,10 @@ class DownloadService : Service() {
         if (body != null) b.setContentText(body)
         if (ongoing) b.setProgress(100, p, indeterminate)
         return b.build()
+    }
+
+    override fun onDestroy() {
+        try { wakeLock?.release() } catch (_: Throwable) {}
+        super.onDestroy()
     }
 }

@@ -1,15 +1,15 @@
 package com.me.ytdl
 
+import android.Manifest
 import android.app.Activity
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.Manifest
-import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -37,10 +37,14 @@ class MainActivity : Activity() {
     private val ACCENT = Color.parseColor("#FF3B4E")
     private val MUTED = Color.parseColor("#8B91A1")
     private val CHIP = Color.parseColor("#232733")
+    private val OK = Color.parseColor("#2ECC71")
+    private val WARN = Color.parseColor("#F5A623")
+    private val BAD = Color.parseColor("#FF7B86")
 
     private lateinit var urlInput: EditText
     private lateinit var fetchBtn: Button
     private lateinit var errView: TextView
+    private lateinit var verView: TextView
     private lateinit var infoBox: LinearLayout
     private lateinit var thumb: ImageView
     private lateinit var titleView: TextView
@@ -49,15 +53,33 @@ class MainActivity : Activity() {
     private lateinit var tabAudio: Button
     private lateinit var chipsBox: LinearLayout
     private lateinit var dlBtn: Button
-    private lateinit var progressBox: LinearLayout
-    private lateinit var progressBar: ProgressBar
-    private lateinit var statusView: TextView
+    private lateinit var jobsHeader: TextView
+    private lateinit var jobsBox: LinearLayout
 
     @Volatile private var ready = false
     private var heights: List<Int> = emptyList()
     private val audioRates = listOf(320, 256, 192, 128)
     private var kind = "video"
     private var quality: Int? = null
+    private var currentTitle = ""
+
+    private class Card(
+        val root: LinearLayout,
+        val title: TextView,
+        val bar: ProgressBar,
+        val status: TextView,
+        val pauseBtn: Button,
+        val removeBtn: Button
+    )
+
+    private val cards = HashMap<Int, Card>()
+    private val handler = Handler(Looper.getMainLooper())
+    private val poller = object : Runnable {
+        override fun run() {
+            sync()
+            handler.postDelayed(this, 700)
+        }
+    }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
@@ -100,6 +122,17 @@ class MainActivity : Activity() {
         handleShare(intent)
     }
 
+    override fun onResume() {
+        super.onResume()
+        handler.removeCallbacks(poller)
+        handler.post(poller)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        handler.removeCallbacks(poller)
+    }
+
     private fun handleShare(i: Intent?) {
         if (i?.action == Intent.ACTION_SEND) {
             val t = i.getStringExtra(Intent.EXTRA_TEXT) ?: return
@@ -119,7 +152,7 @@ class MainActivity : Activity() {
         }
         scroll.addView(root)
 
-        root.addView(label(22f, Color.WHITE, true).apply { text = "⬇️ محمّل يوتيوب" })
+        root.addView(label(26f, Color.WHITE, true).apply { text = "Abdo" })
 
         // بطاقة اللينك
         val card1 = LinearLayout(this).apply {
@@ -142,16 +175,14 @@ class MainActivity : Activity() {
         }
         fetchBtn = btn("جلب الخيارات", ACCENT).apply { setOnClickListener { fetchInfo() } }
         val pasteBtn = btn("لصق من الحافظة", CHIP).apply { setOnClickListener { pasteClip() } }
-        val updBtn = btn("تحديث yt-dlp", CHIP).apply { setOnClickListener { updateEngine() } }
-        errView = label(14f, Color.parseColor("#FF7B86"))
+        errView = label(14f, BAD)
         card1.addView(urlInput)
         card1.addView(fetchBtn)
         card1.addView(pasteBtn)
-        card1.addView(updBtn)
         card1.addView(errView)
         root.addView(card1)
 
-        // بطاقة المعلومات
+        // بطاقة المعلومات والخيارات
         infoBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = bg(CARD, 14)
@@ -187,21 +218,33 @@ class MainActivity : Activity() {
         chipsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         infoBox.addView(chipsBox)
 
-        dlBtn = btn("تحميل", ACCENT).apply { setOnClickListener { startDownload() } }
+        dlBtn = btn("➕ إضافة للتحميل", ACCENT).apply { setOnClickListener { startDownload() } }
         infoBox.addView(dlBtn)
-
-        progressBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
-            setPadding(0, dp(12), 0, 0)
-        }
-        progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100 }
-        statusView = label(13f, MUTED)
-        progressBox.addView(progressBar)
-        progressBox.addView(statusView)
-        infoBox.addView(progressBox)
-
         root.addView(infoBox)
+
+        // قايمة التحميلات
+        jobsHeader = label(18f, Color.WHITE, true).apply {
+            text = "التحميلات"
+            visibility = View.GONE
+            setPadding(0, dp(20), 0, dp(4))
+        }
+        root.addView(jobsHeader)
+        jobsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        root.addView(jobsBox)
+
+        // المحرك + التحديث
+        val engine = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val lp = LinearLayout.LayoutParams(-1, -2)
+            lp.topMargin = dp(24)
+            layoutParams = lp
+        }
+        verView = label(12f, MUTED)
+        val updBtn = btn("🔄 تحديث المحرك (yt-dlp)", CHIP).apply { setOnClickListener { doUpdate(false) } }
+        engine.addView(verView)
+        engine.addView(updBtn)
+        root.addView(engine)
+
         setContentView(scroll)
     }
 
@@ -244,35 +287,51 @@ class MainActivity : Activity() {
         }
     }
 
-    // ------------------------------------------------------------ المحرك
+    // ------------------------------------------------------------ المحرك والتحديث
+    private fun engineVersion(): String? = try {
+        YoutubeDL.getInstance().version(application)
+    } catch (_: Throwable) { null }
+
     private fun initEngine() {
-        setStatus("جاري تجهيز المحرك (أول مرة بياخد شوية)...", showBox = false)
+        verView.text = "جاري تجهيز المحرك (أول مرة بياخد شوية)..."
         fetchBtn.isEnabled = false
         thread {
             try {
                 YoutubeDL.getInstance().init(application)
                 FFmpeg.getInstance().init(application)
                 ready = true
-                runOnUiThread { fetchBtn.isEnabled = true; errView.text = "" }
+                val v = engineVersion()
+                runOnUiThread {
+                    fetchBtn.isEnabled = true
+                    verView.text = "المحرك جاهز • yt-dlp ${v ?: ""}"
+                }
+                // تحديث تلقائي مرة كل 24 ساعة
+                val last = getSharedPreferences("abdo", MODE_PRIVATE).getLong("last_update", 0L)
+                if (System.currentTimeMillis() - last > 24L * 60 * 60 * 1000) doUpdate(true)
             } catch (e: Throwable) {
-                runOnUiThread { errView.text = "فشل تجهيز المحرك:\n${e.message}" }
+                runOnUiThread { showError("فشل تجهيز المحرك:\n${e.message}") }
             }
         }
     }
 
-    private fun updateEngine() {
+    private fun doUpdate(silent: Boolean) {
         if (!ready) return
-        errView.setTextColor(MUTED)
-        errView.text = "جاري تحديث yt-dlp..."
+        if (Downloads.activeCount() > 0) {
+            if (!silent) Toast.makeText(this, "استنى التحميلات تخلص الأول", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (!silent) verView.text = "جاري تحديث yt-dlp..."
         thread {
             try {
-                YoutubeDL.getInstance().updateYoutubeDL(application, YoutubeDL.UpdateChannel.STABLE)
-                runOnUiThread { errView.text = "✅ تم التحديث" }
+                val st = YoutubeDL.getInstance().updateYoutubeDL(application, YoutubeDL.UpdateChannel.STABLE)
+                getSharedPreferences("abdo", MODE_PRIVATE).edit()
+                    .putLong("last_update", System.currentTimeMillis()).apply()
+                val v = engineVersion() ?: ""
+                val msg = if (st.toString().contains("ALREADY")) "✅ yt-dlp على أحدث نسخة $v"
+                else "✅ yt-dlp اتحدّث لـ $v"
+                runOnUiThread { verView.text = msg }
             } catch (e: Throwable) {
-                runOnUiThread {
-                    errView.setTextColor(Color.parseColor("#FF7B86"))
-                    errView.text = "فشل التحديث:\n${e.message}"
-                }
+                if (!silent) runOnUiThread { verView.text = "فشل التحديث (تأكد من النت): ${e.message}" }
             }
         }
     }
@@ -285,13 +344,8 @@ class MainActivity : Activity() {
     }
 
     private fun showError(msg: String) {
-        errView.setTextColor(Color.parseColor("#FF7B86"))
+        errView.setTextColor(BAD)
         errView.text = msg
-    }
-
-    private fun setStatus(msg: String, showBox: Boolean = true) {
-        errView.setTextColor(MUTED)
-        errView.text = if (showBox) errView.text else msg
     }
 
     // ------------------------------------------------------------ جلب البيانات
@@ -301,7 +355,6 @@ class MainActivity : Activity() {
         if (!ready) { showError("المحرك لسه بيجهز، استنى ثواني"); return }
         errView.text = ""
         infoBox.visibility = View.GONE
-        progressBox.visibility = View.GONE
         fetchBtn.isEnabled = false
         fetchBtn.text = "جاري الجلب..."
         thread {
@@ -328,6 +381,7 @@ class MainActivity : Activity() {
 
                 runOnUiThread {
                     heights = if (hs.isEmpty()) listOf(1080, 720, 480, 360) else hs
+                    currentTitle = title
                     titleView.text = title
                     metaView.text = if (dur > 0) fmtDur(dur) else ""
                     if (bmp != null) { thumb.setImageBitmap(bmp); thumb.visibility = View.VISIBLE }
@@ -349,63 +403,121 @@ class MainActivity : Activity() {
         return if (h > 0) "%d:%02d:%02d".format(h, m, x) else "%d:%02d".format(m, x)
     }
 
-    // ------------------------------------------------------------ التحميل (بيشتغل في خدمة بالخلفية)
-    private val handler = Handler(Looper.getMainLooper())
-    private val poller = object : Runnable {
-        override fun run() {
-            when (DownloadService.status) {
-                "running" -> {
-                    progressBox.visibility = View.VISIBLE
-                    infoBox.visibility = View.VISIBLE
-                    dlBtn.isEnabled = false
-                    progressBar.progress = DownloadService.percent
-                    statusView.setTextColor(MUTED)
-                    statusView.text = DownloadService.text
-                    handler.postDelayed(this, 700)
-                }
-                "done", "error" -> {
-                    val ok = DownloadService.status == "done"
-                    progressBox.visibility = View.VISIBLE
-                    infoBox.visibility = View.VISIBLE
-                    progressBar.progress = DownloadService.percent
-                    statusView.setTextColor(Color.parseColor(if (ok) "#2ECC71" else "#FF7B86"))
-                    statusView.text = DownloadService.text
-                    dlBtn.isEnabled = true
-                    DownloadService.status = "idle"
-                }
-                else -> {}
-            }
-        }
-    }
-
-    override fun onResume() {
-        super.onResume()
-        handler.removeCallbacks(poller)
-        handler.post(poller)
-    }
-
-    override fun onPause() {
-        super.onPause()
-        handler.removeCallbacks(poller)
-    }
-
+    // ------------------------------------------------------------ التحميلات المتعددة
     private fun startDownload() {
         val url = urlInput.text.toString().trim()
         val q = quality ?: return
-        if (DownloadService.status == "running") return
+        val dup = Downloads.jobs.any {
+            it.url == url && it.kind == kind && it.q == q &&
+                it.status != "done" && it.status != "cancelled"
+        }
+        if (dup) {
+            Toast.makeText(this, "الملف ده بيتحمّل بالفعل", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val job = Downloads.add(url, kind, q, currentTitle.ifBlank { url })
+        DownloadService.start(this, job)
+        Toast.makeText(this, "اتضاف للتحميل ✅ تقدر تضيف غيره", Toast.LENGTH_SHORT).show()
+        sync()
+    }
 
-        DownloadService.status = "running"
-        DownloadService.percent = 0
-        DownloadService.text = "بدأ التحميل..."
-        errView.text = ""
+    private fun resumeJob(job: Job) {
+        job.pausedByUser = false
+        job.status = "queued"
+        job.text = "في الانتظار..."
+        DownloadService.start(this, job)
+    }
 
-        val i = Intent(this, DownloadService::class.java)
-            .putExtra("url", url)
-            .putExtra("kind", kind)
-            .putExtra("q", q)
-        startForegroundService(i)
+    private fun makeCard(job: Job): Card {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = bg(CARD, 14)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            val lp = LinearLayout.LayoutParams(-1, -2)
+            lp.topMargin = dp(10)
+            layoutParams = lp
+        }
+        val title = label(14f, Color.WHITE, true).apply { maxLines = 2 }
+        val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100 }
+        val status = label(13f, MUTED)
 
-        handler.removeCallbacks(poller)
-        handler.post(poller)
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+        val pauseBtn = btn("", CHIP)
+        pauseBtn.layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f).apply { topMargin = dp(8); marginEnd = dp(6) }
+        val removeBtn = btn("✖ إلغاء", CHIP)
+        removeBtn.layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f).apply { topMargin = dp(8); marginStart = dp(6) }
+        row.addView(pauseBtn)
+        row.addView(removeBtn)
+
+        pauseBtn.setOnClickListener {
+            when (job.status) {
+                "running", "queued" -> {
+                    pauseBtn.isEnabled = false
+                    Downloads.pause(job)
+                }
+                "paused", "error" -> resumeJob(job)
+            }
+        }
+        removeBtn.setOnClickListener {
+            Downloads.cancel(this, job)
+            sync()
+        }
+
+        root.addView(title)
+        root.addView(bar)
+        root.addView(status)
+        root.addView(row)
+        return Card(root, title, bar, status, pauseBtn, removeBtn)
+    }
+
+    private fun sync() {
+        val jobs = Downloads.jobs
+        for (j in jobs) {
+            if (j.status == "cancelled") {
+                cards.remove(j.id)?.let { jobsBox.removeView(it.root) }
+                jobs.remove(j)
+                continue
+            }
+            val c = cards.getOrPut(j.id) {
+                makeCard(j).also { jobsBox.addView(it.root, 0) }
+            }
+            c.title.text = "${j.title}  •  ${j.label}"
+            c.bar.progress = j.percent
+            c.status.text = j.text
+            c.status.setTextColor(
+                when (j.status) {
+                    "done" -> OK
+                    "paused" -> WARN
+                    "error" -> BAD
+                    else -> MUTED
+                }
+            )
+            when (j.status) {
+                "running", "queued" -> {
+                    c.pauseBtn.visibility = View.VISIBLE
+                    c.pauseBtn.text = "⏸ إيقاف مؤقت"
+                    c.pauseBtn.isEnabled = true
+                }
+                "paused" -> {
+                    c.pauseBtn.visibility = View.VISIBLE
+                    c.pauseBtn.text = "▶ استكمال"
+                    c.pauseBtn.isEnabled = true
+                }
+                "error" -> {
+                    c.pauseBtn.visibility = View.VISIBLE
+                    c.pauseBtn.text = "↻ إعادة"
+                    c.pauseBtn.isEnabled = true
+                }
+                else -> c.pauseBtn.visibility = View.GONE
+            }
+            c.removeBtn.text = if (j.status == "done") "إزالة" else "✖ إلغاء"
+        }
+        cards.keys.filter { id -> jobs.none { it.id == id } }.forEach { id ->
+            cards.remove(id)?.let { jobsBox.removeView(it.root) }
+        }
+        jobsHeader.visibility = if (jobs.isEmpty()) View.GONE else View.VISIBLE
     }
 }
